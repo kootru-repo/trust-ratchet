@@ -39,11 +39,18 @@ test("the brief carries the house rules, the protected paths, how to rebuild gen
 
 test("ci codeql writes a pinned workflow outside ci-ok, ci blame-ignore lists a commit once, and status --brief prints the brief", () => {
   process.env.RATCHET_HOME = tmp("home");
+  delete process.env.GH_REPO;
   const repo = tmp("d4");
   execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
-  const yml = codeqlWorkflow();
+  const yml = codeqlWorkflow("main");
   for (const m of yml.matchAll(/uses: (\S+)/g)) assert.match(m[1] ?? "", /@[0-9a-f]{40}$/);
-  assert.equal(said(() => harnessCli(["ci", "codeql", "--project", repo], SOURCE)).value, 0);
+  // CC3: pushes only to the default branch; pull requests and the weekly run as before.
+  assert.match(yml, /^on:\n {2}push:\n {4}branches: \["main"\]\n {2}pull_request:\n {2}schedule:\n/m);
+  // A repository whose default branch cannot be told (no origin here) is refused, never guessed.
+  const unknown = said(() => harnessCli(["ci", "codeql", "--project", repo], SOURCE));
+  assert.equal(unknown.value, 1);
+  assert.match(unknown.text, /Could not tell the default branch/);
+  assert.equal(said(() => harnessCli(["ci", "codeql", "--project", repo, "--default-branch", "main"], SOURCE)).value, 0);
   assert.equal(fs.readFileSync(path.join(repo, ".github/workflows/codeql.yml"), "utf8"), yml);
   assert.equal(said(() => harnessCli(["ci", "codeql", "--project", repo], SOURCE)).value, 1);
   assert.equal(said(() => harnessCli(["ci", "blame-ignore", "--project", repo, "--commit", "abc"], SOURCE)).value, 1);
@@ -68,8 +75,8 @@ test("review of D4: secrets in commands are left out, incomplete generated entri
   const upper = SHA.toUpperCase();
   assert.equal(withBlameIgnore(`# x\r\n${SHA}\r\n`, upper, "again"), `# x\r\n${SHA}\r\n`);
   assert.equal(withBlameIgnore("# x\r\n", upper, "n"), `# x\r\n# n\r\n${SHA}\r\n`);
-  assert.match(codeqlWorkflow(), /actions: read\n {6}contents: read\n {6}security-events: write/);
-  assert.match(codeqlWorkflow(), /codeql-action\/init@915412ff23e8b7659517e607487dbeae018f2934 # v4\.39\.5/);
+  assert.match(codeqlWorkflow("main"), /actions: read\n {6}contents: read\n {6}security-events: write/);
+  assert.match(codeqlWorkflow("main"), /codeql-action\/init@915412ff23e8b7659517e607487dbeae018f2934 # v4\.39\.5/);
   const outside = tmp("nogit");
   assert.match(said(() => harnessCli(["status", "--project", outside, "--brief"], SOURCE)).text, /No git repository here, so there is no brief/);
 });

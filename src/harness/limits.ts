@@ -18,6 +18,8 @@ export const BUDGET_STEP_S = 15;
 export const OVER_COUNT = "over the limit of";
 export const OUT_OF_BUDGET = "time budget used up";
 export const CUT_BY_BUDGET = "cut short by the time budget of the turn checks";
+/** TE1: how a turn end notes a timeout on a machine that was already busy (turn.ts). */
+export const MACHINE_BUSY = "machine busy";
 
 export type SkipCause = "count" | "budget" | "cut";
 /** Pure: why a command did not run, where the reason is one of the turn-end limits. Anything else is null. */
@@ -45,8 +47,12 @@ export type TurnStat = { time: string; sessionId: string; ranSeconds: number; wa
 export const turnStats = (records: RecordLike[]): TurnStat[] => {
   const before = new Map<string, Set<string>>();
   return records.flatMap((r) => {
-    const ran = r.outcomes.filter((o) => o.seconds > 0);
-    const owedNow = new Set(r.outcomes.filter((o) => o.kind === "test" && ["count", "budget"].includes(skipCause(o) ?? "")).map((o) => o.name));
+    // TE1: a timeout on a busy machine says nothing about how long tests take, so its seconds stay out of the numbers.
+    const busySeconds = r.outcomes.filter((o) => (o.note ?? "").startsWith(MACHINE_BUSY)).reduce((s, o) => s + o.seconds, 0);
+    const ran = r.outcomes.filter((o) => o.seconds > 0 && !(o.note ?? "").startsWith(MACHINE_BUSY));
+    // In a turn with a busy timeout, a budget skip is the machine's doing, so only the count can make a test owed there.
+    const owedCauses = busySeconds > 0 ? ["count"] : ["count", "budget"];
+    const owedNow = new Set(r.outcomes.filter((o) => o.kind === "test" && owedCauses.includes(skipCause(o) ?? "")).map((o) => o.name));
     const owedBefore = before.get(r.sessionId) ?? new Set<string>();
     before.set(r.sessionId, owedNow);
     const skipped = (cause: SkipCause): string[] => r.outcomes.filter((o) => skipCause(o) === cause).map((o) => o.name);
@@ -54,13 +60,15 @@ export const turnStats = (records: RecordLike[]): TurnStat[] => {
       time: r.time,
       sessionId: r.sessionId,
       ranSeconds: ran.reduce((s, o) => s + o.seconds, 0),
-      wallS: r.wallS ?? ran.reduce((s, o) => s + o.seconds, 0),
+      wallS: Math.max(0, (r.wallS ?? ran.reduce((s, o) => s + o.seconds, 0) + busySeconds) - busySeconds),
       fileS: r.fileS ?? 0,
       testSeconds: ran.filter((o) => o.kind === "test").map((o) => o.seconds),
       otherSeconds: ran.filter((o) => o.kind !== "test").reduce((s, o) => s + o.seconds, 0),
       overCount: skipped("count"),
-      outOfBudget: skipped("budget"),
-      cut: skipped("cut"),
+      // A turn with a busy timeout spent its budget waiting on the machine: what was cut or skipped after it says nothing
+      // about the limits, so it does not push the loop to lower the test count.
+      outOfBudget: busySeconds > 0 ? [] : skipped("budget"),
+      cut: busySeconds > 0 ? [] : skipped("cut"),
       stillOwed: [...owedNow].filter((n) => owedBefore.has(n)),
     };
     return ran.length > 0 || stat.cut.length > 0 || stat.outOfBudget.length > 0 ? [stat] : [];

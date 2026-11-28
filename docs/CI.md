@@ -21,6 +21,17 @@ It finds:
 
 It pins the gate to the commit of your installed Ratchet's release tag, after checking that the gate is there.
 
+The caller runs once per change:
+- **Pushes:** CI runs on pushes to the default branch only. Pull requests and the merge queue run it for every other change.
+- **One run per pull request:** pushes to one pull request share a concurrency group, so a newer push cancels the older run.
+- **The default branch:** every run there has a group of its own, so it is never cancelled or replaced.
+
+`ci init` reads the default branch from origin, or from GitHub through `gh`. When neither can tell, it refuses: give it with `--default-branch <name>`.
+
+Tags and pushes to other branches no longer start CI by themselves. If you push branches without pull requests, or tag commits outside the default branch, use `--push-branches all`. `release.yml` refuses a tag without a passing `ci-ok`.
+
+`--docs-skip` sets the gate's `docs-skip` input. A change that touches only Markdown files and LICENSE then skips lint and tests; Ratchet's checks still run, and a code file renamed to `.md` counts as code. Leave it off if a test reads a Markdown file. The gate reports what it decided in its `code` output.
+
 The workflow it writes holds a `ci-ok` job that needs the gate. Keep `ci-ok` in your file: a job inside a reusable workflow is named `gate / …`, so a ruleset could never require it by name.
 
 `ci init` writes a ruleset file and prints the command that makes `main` require `ci-ok`. You run that command; Ratchet never changes repository settings. The ruleset has no bypass, blocks force pushes and deletion, and accepts `ci-ok` only from GitHub Actions.
@@ -124,7 +135,7 @@ Make the built program print its version and commit: `app 1.2.3 (0123456789ab)`.
 ratchet ci codeql
 ```
 
-This writes a CodeQL workflow for JavaScript and TypeScript, pinned to commits. It runs on every push and pull request and weekly. It does not block merges unless you add it to the ruleset.
+This writes a CodeQL workflow for JavaScript and TypeScript, pinned to commits. It runs on pull requests, on pushes to the default branch, and weekly. It does not block merges unless you add it to the ruleset.
 
 For a web interface, add a job of your own that drives a real browser (Playwright, or Safari on macOS) against the built pages. Keep it outside `ci-ok` until it is reliable.
 

@@ -43,11 +43,69 @@ on:
         description: Where to install Ratchet from, for example github:kootru-repo/trust-ratchet#<the commit this gate is pinned to>. Required with ratchet-check where the runner does not give a called workflow its own commit
         type: string
         default: ""
+      docs-skip:
+        description: Skip lint and tests when a change touches only Markdown files and LICENSE (Ratchet's checks still run). Leave it off when a test reads a Markdown file
+        type: boolean
+        default: false
+    outputs:
+      code:
+        description: "true when lint and tests were to run: docs-skip is off, or the change touches more than Markdown and LICENSE; false for Markdown only; unknown when the change filter failed"
+        value: ${{ inputs.docs-skip && (jobs.changes.outputs.code || 'unknown') || 'true' }}
 permissions:
   contents: read
 jobs:
+  # Decides whether lint and tests run, only when docs-skip is on, so a caller with it off pays for no extra job. lint and
+  # test name their own status (!cancelled()), so a skipped changes job never skips them silently: they run unless
+  # docs-skip is on and changes said Markdown only; if changes fails they are skipped and the gate fails with it.
+  changes:
+    if: inputs.docs-skip
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: decide
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # find_base: begin (the same in the ratchet job; test/ciinit.test.ts checks)
+          valid() { [ -n "$1" ] && [ "$1" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
+          find_base() {
+            base=""
+            for c in "${PR_BASE}" "${QUEUE_BASE}" "${BEFORE}"; do if valid "$c"; then base="$c"; break; fi; done
+            if [ -z "${base}" ]; then
+              # A new branch, or a force push that dropped the old head: compare with where it left the default
+              # branch, or on the default branch itself with the commit before.
+              mb=$(git merge-base HEAD "origin/${DEFAULT_BRANCH}" 2>/dev/null || true)
+              if valid "${mb}" && [ "${mb}" != "$(git rev-parse HEAD)" ]; then base="${mb}";
+              elif git rev-parse -q --verify HEAD~1 >/dev/null; then base=$(git rev-parse HEAD~1); fi
+            fi
+          }
+          # find_base: end
+          find_base
+          if [ -z "${base}" ]; then echo "No base to compare with: lint and tests run."; echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # --no-renames: a code file renamed to .md shows as its old path too, so it counts as code.
+          code=false
+          any=false
+          while IFS= read -r -d '' f; do
+            any=true
+            case "$f" in
+              *.md|*.MD|LICENSE|*/LICENSE) ;;
+              *) code=true ;;
+            esac
+          done < <(git diff --no-renames --name-only -z "${base}" HEAD)
+          if [ "${any}" != "true" ]; then code=true; fi
+          echo "Base: ${base}; lint and tests run: ${code}"
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
   lint:
-    if: inputs.lint-command != ''
+    needs: changes
+    if: ${{ !cancelled() && inputs.lint-command != '' && ((!inputs.docs-skip && needs.changes.result == 'skipped') || (inputs.docs-skip && needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -98,21 +156,28 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RATCHET_HOME: ${{ runner.temp }}/ratchet-home
         run: |
+          # find_base: begin (the same in the changes job; test/ciinit.test.ts checks)
           valid() { [ -n "$1" ] && [ "$1" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
-          base=""
-          for c in "${PR_BASE}" "${QUEUE_BASE}" "${BEFORE}"; do if valid "$c"; then base="$c"; break; fi; done
-          if [ -z "${base}" ]; then
-            # A new branch, or a force push that dropped the old head: compare with where it left the default
-            # branch, or on the default branch itself with the commit before.
-            mb=$(git merge-base HEAD "origin/${DEFAULT_BRANCH}" 2>/dev/null || true)
-            if valid "${mb}" && [ "${mb}" != "$(git rev-parse HEAD)" ]; then base="${mb}";
-            elif git rev-parse -q --verify HEAD~1 >/dev/null; then base=$(git rev-parse HEAD~1);
-            else echo "The first commit of the repository: nothing to compare with."; exit 0; fi
-          fi
+          find_base() {
+            base=""
+            for c in "${PR_BASE}" "${QUEUE_BASE}" "${BEFORE}"; do if valid "$c"; then base="$c"; break; fi; done
+            if [ -z "${base}" ]; then
+              # A new branch, or a force push that dropped the old head: compare with where it left the default
+              # branch, or on the default branch itself with the commit before.
+              mb=$(git merge-base HEAD "origin/${DEFAULT_BRANCH}" 2>/dev/null || true)
+              if valid "${mb}" && [ "${mb}" != "$(git rev-parse HEAD)" ]; then base="${mb}";
+              elif git rev-parse -q --verify HEAD~1 >/dev/null; then base=$(git rev-parse HEAD~1); fi
+            fi
+          }
+          # find_base: end
+          find_base
+          if [ -z "${base}" ]; then echo "The first commit of the repository: nothing to compare with."; exit 0; fi
           echo "Base: ${base}"
           ratchet check --base "${base}" --checks "${CHECKS}"
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && ((!inputs.docs-skip && needs.changes.result == 'skipped') || (inputs.docs-skip && needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
     strategy:
       fail-fast: false
       matrix:

@@ -12,6 +12,7 @@ import { ensureBaseline, readTurn, relTo, repoRoot, sessionBaselines, sweepSessi
 import { allOff, effective, logLine, projectDir, readConfig, readJson, readState, writeJson, type State } from "./state.ts";
 import { fileFindings, readRules, runTurn, writeRecord } from "./turn.ts";
 import { STOP_MARGIN_S, STOP_TIMEOUT_S, skipCause } from "./limits.ts";
+import { ciRefreshPlan, ciSessionLine, githubRepoOf, readCiCache, takeCiLock } from "./cidoctor.ts";
 
 /** What Claude Code sends a hook on stdin. Only the fields the harness reads. */
 export type Payload = {
@@ -75,6 +76,34 @@ const startLoop = (root: string): void => {
   }
 };
 
+/**
+ * B5 (RATCHET_CI_PLAN.md): keep the CI cache of a project with a GitHub origin fresh, without waiting on the network.
+ * Unlike the loop, this is not held back by the auto switch or by memory: it is two to four gh calls, and a red main
+ * that nobody is told about costs more. The child frees the lock (ratchet ci doctor --main-only).
+ */
+const startCiRefresh = (root: string): void => {
+  try {
+    if (ciRefreshPlan(githubRepoOf(root), readCiCache(root), new Date()) !== "start") return;
+    const token = takeCiLock(root);
+    if (!token) return;
+    const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.ts");
+    const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", cli, "ci", "doctor", "--main-only", "--quiet", "--lock-token", token, "--project", root], { detached: true, stdio: "ignore", windowsHide: true, env: { ...process.env, RATCHET_CHILD: "1" } });
+    child.on("error", (e) => logLine("errors.log", `ci refresh, ${root}: ${e.message}`));
+    child.unref();
+  } catch (e) {
+    logLine("errors.log", `ci refresh, ${root}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+  }
+};
+
+/** B5: the line about a red or stopped default branch, from the cache only. */
+const ciLine = (root: string): string => {
+  try {
+    return ciSessionLine(readCiCache(root), new Date()) ?? "";
+  } catch {
+    return "";
+  }
+};
+
 const shorten = (value: unknown): unknown => {
   if (typeof value === "string") return value.length > 200 ? `${value.slice(0, 200)}... (${value.length} chars)` : value;
   if (Array.isArray(value)) return value.slice(0, 10).map(shorten);
@@ -106,12 +135,14 @@ const sessionStart = (state: State, payload: Payload, sessionId: string): object
     `Before your turn ends, the same checks run on every file this session changed${commands.length > 0 ? `, then: ${commands.join(", ")}` : ""}. ${mode === "enforce" ? `A failure that is this session's holds the turn, at most ${MAX_HOLDS} times.` : "Failures are reported, nothing is held."}`,
     "These are program results, not opinions. Fix the cause; do not switch a check off.",
     ...((line) => (line ? [line] : []))(offUnseen(root)),
+    ...((line) => (line ? [line] : []))(ciLine(root)),
     ...(config.auto ? ["The harness also works by itself after each checked turn: it writes a trial rule from a fix commit, maps a new test once it has passed alone, lowers backlogs, and records its verification level. It only tightens, and it tells you here what it changed."] : []),
     ...((): string[] => {
       const learned = loopNotes(root);
       return learned ? [`Since the last session the harness changed or noted:\n${learned}`] : [];
     })(),
   ].join("\n");
+  startCiRefresh(root);
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } };
 };
 

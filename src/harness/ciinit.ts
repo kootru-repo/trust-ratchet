@@ -36,15 +36,20 @@ const yamlString = (s: string): string => JSON.stringify(s);
  * Pure: the caller workflow. The gate is pinned to a commit; the tag it came from is a comment. With `ratchetCheck`, the
  * gate also runs Ratchet's checks, installing Ratchet from the same commit: a called workflow cannot read its own commit.
  */
-export const callerWorkflow = ({ plan, sha, tag, ratchetCheck = false }: { plan: CiPlan; sha: string; tag: string; ratchetCheck?: boolean }): string =>
+export const callerWorkflow = ({ plan, sha, tag, ratchetCheck = false, defaultBranch = "", pushBranches = "default", docsSkip = false }: { plan: CiPlan; sha: string; tag: string; ratchetCheck?: boolean; /** CC1: pushes run CI on this branch only; pull requests and the merge queue run it for the rest. Not used with pushBranches "all". */ defaultBranch?: string; /** "all" keeps a run for a push to any branch, for projects that push branches without pull requests. */ pushBranches?: "default" | "all"; /** CC2: let the gate skip lint and tests when only Markdown changed. */ docsSkip?: boolean }): string =>
   [
     "name: CI",
     "# Written by `ratchet ci init`. The checks run in Ratchet's reusable gate, pinned to one commit;",
     "# ci-ok stays here so a ruleset on main can require it by that name.",
     "on:",
-    "  push:",
+    ...(pushBranches === "all" ? ["  push:"] : ["  push:", `    branches: [${yamlString(defaultBranch)}]`]),
     "  pull_request:",
     "  merge_group:",
+    "# One run per change: pushes to one pull request share a group and the newer cancels the older. Any other run has a",
+    "# group of its own event, branch and commit, so a run on the default branch is never cancelled or replaced.",
+    "concurrency:",
+    "  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}@{1}', github.ref, github.sha) }}",
+    "  cancel-in-progress: true",
     "permissions:",
     "  contents: read",
     "jobs:",
@@ -59,6 +64,7 @@ export const callerWorkflow = ({ plan, sha, tag, ratchetCheck = false }: { plan:
     `      check-command: ${yamlString(plan.check)}`,
     `      test-command: ${yamlString(plan.test)}`,
     ...(ratchetCheck ? ["      ratchet-check: true", `      ratchet-package: ${yamlString(`github:${GATE_REPO}#${sha}`)}`] : []),
+    ...(docsSkip ? ["      docs-skip: true"] : []),
     "  ci-ok:",
     "    if: always()",
     "    needs: [gate]",
@@ -82,6 +88,32 @@ export const rulesetJson = (): string =>
     null,
     2,
   )}\n`;
+
+/** Pure: is this a branch name a workflow's `branches:` filter takes literally? No option-like or pattern characters. */
+export const plainBranchName = (name: string): boolean => /^[A-Za-z0-9._/-]+$/.test(name) && !name.startsWith("-") && !name.includes("..") && !name.endsWith("/") && !name.endsWith(".lock");
+
+/** Pure: the default branch from `git ls-remote --symref origin HEAD` ("ref: refs/heads/main\tHEAD"), or null. */
+export const parseSymref = (out: string): string | null => /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/m.exec(out)?.[1] ?? null;
+
+/** CC1: a repository's default branch, from its origin (no prompt for credentials), else from GitHub through gh; null when
+ *  neither can tell. Never the current branch: a caller written on a feature branch would then run on that branch only. */
+export const readDefaultBranch = (root: string): string | null => {
+  // No prompt of any kind: git's own, Git Credential Manager's window, or ssh asking for a key or a host.
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", GIT_SSH_COMMAND: "ssh -o BatchMode=yes", GH_PROMPT_DISABLED: "1" };
+  try {
+    const found = parseSymref(execFileSync("git", ["-C", root, "ls-remote", "--symref", "origin", "HEAD"], { encoding: "utf8", timeout: 20_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env }));
+    if (found) return found;
+  } catch {
+    // no origin, offline, or no access: try gh
+  }
+  try {
+    const out = execFileSync("gh", ["repo", "view", "--json", "defaultBranchRef"], { cwd: root, encoding: "utf8", timeout: 20_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
+    const name = (JSON.parse(out) as { defaultBranchRef?: { name?: string } }).defaultBranchRef?.name;
+    return typeof name === "string" && name !== "" ? name : null;
+  } catch {
+    return null;
+  }
+};
 
 /** The commit a tag of the public repository points at, or null when it cannot be told (no network, no such tag). */
 export const resolveTag = (tag: string): string | null => {
@@ -147,12 +179,14 @@ export const readNodeVersion = (root: string): string | undefined => {
 };
 
 /** Pure (D6): a CodeQL workflow for JavaScript and TypeScript, pinned to commits. It is not part of ci-ok unless a ruleset adds it. */
-export const codeqlWorkflow = (): string =>
+export const codeqlWorkflow = (defaultBranch: string): string =>
   [
     "name: CodeQL",
     "# Written by `ratchet ci codeql`. Not part of ci-ok: add it to the ruleset only if you want it to block merges.",
+    "# Pull requests are analysed; of pushes, only those to the default branch (CC3).",
     "on:",
     "  push:",
+    `    branches: [${yamlString(defaultBranch)}]`,
     "  pull_request:",
     "  schedule:",
     "    - cron: \"17 4 * * 1\"",

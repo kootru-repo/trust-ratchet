@@ -20,7 +20,7 @@ import { VERSION } from "./version.ts";
 import { checkLogFile } from "./harness/decisionlog.ts";
 import { checkDrivers, renderDriverFaults } from "./harness/drivers.ts";
 import { autoMergeMayBeOn, readGates, refusal } from "./harness/mergeclass.ts";
-import { DEFAULT_LIMITS, decideLaunch, readMachine } from "./swarm/launchgate.ts";
+import { appendLaunch, DEFAULT_HELPERS, DEFAULT_LIMITS, decideLaunch, launchEntry, launchReport, readLaunchLog, readMachine } from "./swarm/launchgate.ts";
 import { countTokens, readSession, renderTokens } from "./harness/tokens.ts";
 import { recordGuard, writeGuard } from "./harness/guardwriter.ts";
 import { adopt, faultReturns, renderSweep, summarizeSweep, sweep, walk, walkFixes, type SweepState } from "./harness/guardsweep.ts";
@@ -42,7 +42,8 @@ const flags = (name: string): string[] => argv.flatMap((a, i) => (a === `--${nam
 const log = (line: string): void => console.error(`[${new Date().toISOString().slice(11, 19)}] ${line}`);
 
 const USAGE = `ratchet mutate --file <path> --test "<command>" [--max 20] [--timeout 120] [--project <dir>]   break the file on purpose in a temporary copy and report which breaks the test misses (exit 0 all caught, 1 missed, 2 usage, 3 test fails unbroken, 4 wait, 5 nothing to try)
-ratchet launchgate [--workers <n>] [--max-workers <n>] [--max-ram <pct>]   (exit 0 start, 1 wait)
+ratchet launchgate [--workers <n>] [--max-workers <n>] [--max-ram <pct>] [--caller <name>] [--helpers <regex>]   (exit 0 start, 1 wait; each decision is logged)
+ratchet launchgate --report [--days 7]   the logged decisions per hour: how often the gate said go, and why it said wait
 ratchet gates [--project <dir>] [--file <gates.json>]   (exit 0 when row 18 allows auto-merge, 1 when rows are open)
 ratchet decisions <log.md> [--repo <dir>] [--previous <file>]
 ratchet drivers [--project <dir>]   (checks each configured driver against the contract; runs them)
@@ -147,8 +148,26 @@ const main = async (): Promise<void> => {
     return;
   }
   if (argv[0] === "launchgate") {
+    if (argv.includes("--report")) {
+      const days = Number(flag("days", "7"));
+      console.log(launchReport(readLaunchLog(), Number.isFinite(days) && days > 0 ? days : 7, new Date()));
+      return;
+    }
     const workers = Number(flag("workers", "0"));
-    const d = decideLaunch(await readMachine(workers), { ...DEFAULT_LIMITS, maxWorkers: Number(flag("max-workers", String(DEFAULT_LIMITS.maxWorkers))), maxRamPercent: Number(flag("max-ram", String(DEFAULT_LIMITS.maxRamPercent))) });
+    // LG2: a pattern that does not compile falls back to the default. The exit codes stay 0 (start) and 1 (wait):
+    // callers read any other exit as go.
+    let helper = DEFAULT_HELPERS;
+    const given = flag("helpers", "");
+    if (given !== "") {
+      try {
+        helper = new RegExp(given, "i");
+      } catch (e) {
+        console.error(`--helpers is not a pattern (${e instanceof Error ? e.message : String(e)}); the default is used.`);
+      }
+    }
+    const m = await readMachine(workers, 500, helper);
+    const d = decideLaunch(m, { ...DEFAULT_LIMITS, maxWorkers: Number(flag("max-workers", String(DEFAULT_LIMITS.maxWorkers))), maxRamPercent: Number(flag("max-ram", String(DEFAULT_LIMITS.maxRamPercent))) });
+    appendLaunch(launchEntry(m, d, flag("caller", "cli"), new Date()));
     console.log(d.start ? "start" : `wait: ${d.reasons.join("; ")}`);
     process.exitCode = d.start ? 0 : 1;
     return;
@@ -165,7 +184,7 @@ const main = async (): Promise<void> => {
       return;
     }
     // One test runs at a time, so only the gate's memory and processor limits apply, not its process count.
-    const d = decideLaunch(await readMachine(0), { ...DEFAULT_LIMITS, maxProcesses: Number.POSITIVE_INFINITY });
+    const d = decideLaunch(await readMachine(0, 500, null), { ...DEFAULT_LIMITS, maxProcesses: Number.POSITIVE_INFINITY });
     if (!d.start) {
       console.log(`wait: ${d.reasons.join("; ")}`);
       process.exitCode = 4;

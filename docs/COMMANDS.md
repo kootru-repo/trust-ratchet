@@ -3,7 +3,7 @@
 This is the output of `ratchet help`. Every command takes `--project <dir>` where shown; the default is the current folder. `ratchet --version` prints the version.
 
 ```
-Ratchet 0.2.2: a trust harness for AI coding agents.
+Ratchet 0.3.0: a trust harness for AI coding agents.
 
 Start here:
   ratchet install                              add the hooks to Claude Code (your settings file is backed up first)
@@ -18,7 +18,8 @@ Guide: https://github.com/kootru-repo/trust-ratchet#readme
 
 Every command:
 ratchet mutate --file <path> --test "<command>" [--max 20] [--timeout 120] [--project <dir>]   break the file on purpose in a temporary copy and report which breaks the test misses (exit 0 all caught, 1 missed, 2 usage, 3 test fails unbroken, 4 wait, 5 nothing to try)
-ratchet launchgate [--workers <n>] [--max-workers <n>] [--max-ram <pct>]   (exit 0 start, 1 wait)
+ratchet launchgate [--workers <n>] [--max-workers <n>] [--max-ram <pct>] [--caller <name>] [--helpers <regex>]   (exit 0 start, 1 wait; each decision is logged)
+ratchet launchgate --report [--days 7]   the logged decisions per hour: how often the gate said go, and why it said wait
 ratchet gates [--project <dir>] [--file <gates.json>]   (exit 0 when row 18 allows auto-merge, 1 when rows are open)
 ratchet decisions <log.md> [--repo <dir>] [--previous <file>]
 ratchet drivers [--project <dir>]   (checks each configured driver against the contract; runs them)
@@ -70,9 +71,11 @@ ratchet census [--project <dir>] [--tighten]          every rule: count now agai
 ratchet hatches [--project <dir>] [--set-ceiling]     escape hatches in the repository against the stored ceiling
 ratchet measure [--project <dir>] [--last 200]        outcomes from git history and the harness's own records
 ratchet check --base <ref> [--checks name,name] [--project <dir>]   the turn-end checks on everything changed since <ref>, for CI: any finding fails (exit 1)
-ratchet ci codeql [--project <dir>] [--force]   write .github/workflows/codeql.yml (JavaScript and TypeScript), pinned; not part of ci-ok
+ratchet ci doctor [--project <dir>] [--main-only] [--quiet] [--lock-token <t>]   read-only: the default branch's last CI run (never started, failed, cancelled ...), whether ci-ok is required, whether the gate is pinned; exit 0 ok, 1 a problem, 2 could not check
+ratchet ci codeql [--project <dir>] [--default-branch <name>] [--force]   write .github/workflows/codeql.yml (JavaScript and TypeScript), pinned; not part of ci-ok
 ratchet ci blame-ignore --commit <sha> [--note <text>] [--project <dir>]   list a layout-only commit (a formatter run) in .git-blame-ignore-revs
-ratchet ci init [--project <dir>] [--os ubuntu-latest,windows-latest] [--ref <commit>] [--tag <name>] [--skip-ref-check] [--force]   write .github/workflows/ci.yml calling the reusable gate; prints the ruleset command, pushes nothing
+ratchet ci init [--project <dir>] [--os ubuntu-latest,windows-latest] [--ref <commit>] [--tag <name>] [--skip-ref-check] [--default-branch <name>] [--push-branches default|all] [--docs-skip] [--force]   write .github/workflows/ci.yml calling the reusable gate; prints the ruleset command, pushes nothing
+                                                      --docs-skip: skip lint and tests on Markdown-only changes; leave it off if a test reads Markdown, and use it only with a gate release that has the docs-skip input
 ratchet allow-protected --path <glob> [--minutes 30] [--project <dir>]   allow changes to protected files (builtin:protected) for a while, logged
 ratchet must-not add --files <glob>... --pattern <regex on the line> --reason <why it is fine> [--project <dir>]
 ratchet must-not from-vault --vault <dir> --review <review .json>... [--project <dir>]   false-alarm rulings become must-not-flag cases

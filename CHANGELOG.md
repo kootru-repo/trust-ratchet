@@ -2,6 +2,26 @@
 
 Notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [0.3.0] - 2026-11-28
+
+Run `ratchet install` again after updating, so the installed copy the hooks run has these changes.
+
+### Changed
+- `ratchet ci init` writes a caller that runs once per change. A push runs CI only on the default branch, and pull requests and the merge queue run it for the rest. Pushes to one pull request share a concurrency group, so a newer push cancels the older run. A run on the default branch is never cancelled. The default branch is read from origin, or from GitHub through `gh`; if neither can tell, `ci init` refuses and asks for `--default-branch`. `--push-branches all` keeps a run for a push to any branch.
+  - After you re-run `ci init`, pushes to other branches and tags no longer run CI on their own. If you tag commits outside the default branch, keep `--push-branches all`: `release.yml` refuses a tag without a passing `ci-ok`.
+- `ratchet ci codeql` writes CodeQL for pull requests, pushes to the default branch, and weekly.
+
+### Added
+- `ratchet ci doctor`: a read-only check of the default branch's last CI run (never started, failed, cancelled, timed out), whether `ci-ok` is required, and whether the gate is pinned. It exits 0 when all is well, 1 on a problem, and 2 when it could not check. At session start, a line says when main CI is red or stopped.
+- The launch gate logs each decision to `launch.jsonl` and counts idle helper processes apart. `ratchet launchgate --report` shows decisions by hour and the best hours to launch.
+- The gate's `docs-skip` input, off by default. When it is on, lint and tests are skipped for a change that touches only Markdown files and LICENSE; Ratchet's checks still run, and a code file renamed to `.md` counts as code. With it off, nothing changes and no extra job runs. The gate has a new output, `code`. `ratchet ci init --docs-skip` sets the input; leave it off if a test reads Markdown, and use it only with a gate pin that has the input.
+
+### Fixed
+- A turn-end test that times out while the machine was already busy keeps its mapping. The timeout is noted, and the test runs again when its files change.
+- On Windows, a turn-end command that times out no longer leaves child processes running. Its whole process tree is stopped.
+
 ## [0.2.2] - 2026-11-27
 
 ### Fixed

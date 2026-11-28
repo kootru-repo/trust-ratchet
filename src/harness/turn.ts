@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { execFileSync } from "node:child_process";
-import { forShell } from "../shellcmd.ts";
+import { execFileSync, spawnSync } from "node:child_process";
+import { killLeftovers, readProcRows } from "./treekill.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -13,8 +13,11 @@ import { checkBoundaries } from "./boundaries.ts";
 import { builtinName, runBuiltin } from "./builtins.ts";
 import { judgeComments, type CommentsConfig } from "./comments.ts";
 import { baselineComments, baselineHatches, changedFiles, currentHead, isClean, readSource, readTurn, trackedFiles, writeTurn, type Baseline } from "./session.ts";
-import { projectDir, projectFile, readConfig, readJson, slug, writeJson, writeText, type CheckCmd, type Mode } from "./state.ts";
-import { CUT_BY_BUDGET, OUT_OF_BUDGET, effectiveLimits, nextWaits, skipCause } from "./limits.ts";
+import { projectDir, projectFile, ramUsed, readConfig, readJson, slug, writeJson, writeText, type CheckCmd, type Mode } from "./state.ts";
+import { forShell } from "../shellcmd.ts";
+import { DEFAULT_LIMITS } from "../swarm/launchgate.ts";
+import { CUT_BY_BUDGET, MACHINE_BUSY, OUT_OF_BUDGET, effectiveLimits, nextWaits, skipCause } from "./limits.ts";
+export { MACHINE_BUSY };
 
 export const readRules = (root: string): Rule[] => readJson<Rule[]>(projectFile(root, "rules.json"), []);
 
@@ -73,6 +76,12 @@ export const fileFindings = ({ baseline, file, rules, comments }: { baseline: Ba
   return { findings, ran: [syntax === "not-run" ? "syntax (no parser for this file type)" : "syntax", `${rules.filter((r) => matchesAny(file, r.files)).length} rules`, "escape hatches", ...(commentMode === "off" ? [] : [`comments (${commentMode})`])] };
 };
 
+/** Pure (TE1): why the machine was busy before a command started, or undefined. Memory only: a CPU sample over the run
+ *  would include the command's own load, and one before it would need a wait in this synchronous hook. Compared unrounded,
+ *  as the launch gate compares it. */
+export const busyBefore = (ramBeforePercent: number, limit: number = DEFAULT_LIMITS.maxRamPercent): string | undefined =>
+  ramBeforePercent >= limit ? `RAM ${Math.round(ramBeforePercent)}% before it started, limit ${limit}%` : undefined;
+
 export type Outcome = { kind: "check" | "test" | "driver"; name: string; command: string; status: "pass" | "fail" | "fail-elsewhere" | "not-run"; note: string; seconds: number };
 
 const tailOf = (output: string, n: number): string => output.split(/\r?\n/).filter((l) => l.trim() !== "").slice(-n).join("\n");
@@ -82,9 +91,12 @@ const tailOf = (output: string, n: number): string => output.split(/\r?\n/).filt
  * A command that could not run or ran out of time is "not-run": never a pass, never a failure.
  * A failure holds the turn only when it is the session's: its lines name a changed file, or the command is known to have passed before.
  */
-export const judgeCommand = ({ check, kind, command, status, output, timedOut, changed, knownGreen, seconds }: { check: CheckCmd; kind: Outcome["kind"]; command: string; status: number; output: string; timedOut: boolean; changed: string[]; knownGreen: boolean; seconds: number }): { outcome: Outcome; finding: Finding | null } => {
+export const judgeCommand = ({ check, kind, command, status, output, timedOut, changed, knownGreen, seconds, busy }: { check: CheckCmd; kind: Outcome["kind"]; command: string; status: number; output: string; timedOut: boolean; changed: string[]; knownGreen: boolean; seconds: number; /** TE1: why the machine was busy before a command that then ran out of its own time. */ busy?: string }): { outcome: Outcome; finding: Finding | null } => {
   const base = { kind, name: check.name, command, seconds };
   const fix = kind === "check" ? "Fix what the command reports in the files you changed, then let it run again." : "Make the code pass: change the code, not the test, unless the test itself is wrong, and say so if it is.";
+  // TE1: a timeout on a machine that was already busy says nothing about the command. The note does not start "did not
+  // finish", so the loop does not count it toward taking a mapped test out; it is not owed either (limits.ts skipCause).
+  if (timedOut && busy) return { outcome: { ...base, status: "not-run", note: `${MACHINE_BUSY} (${busy}): did not finish inside its time limit` }, finding: null };
   if (timedOut) return { outcome: { ...base, status: "not-run", note: "did not finish inside its time limit" }, finding: null };
   if (status === 0) return { outcome: { ...base, status: "pass", note: "" }, finding: null };
   if (broke(output)) return { outcome: { ...base, status: "not-run", note: `could not run: ${tailOf(output, 2)}` }, finding: null };
@@ -100,14 +112,35 @@ export const judgeCommand = ({ check, kind, command, status, output, timedOut, c
 const quote = (f: string): string => `"${f}"`;
 
 type Ran = { status: number; output: string; timedOut: boolean };
-const runCommand = ({ command, cwd, limitMs }: { command: string; cwd: string; limitMs: number }): Ran => {
-  try {
-    const output = execFileSync(forShell(command), { cwd, shell: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: limitMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, env: { ...process.env, RATCHET_CHILD: "1" } });
-    return { status: 0, output, timedOut: false };
-  } catch (err) {
-    const e = err as { status?: number | null; stdout?: string; stderr?: string; code?: string; signal?: string | null };
-    return { status: e.status ?? 2, output: `${e.stdout ?? ""}\n${e.stderr ?? ""}`, timedOut: e.code === "ETIMEDOUT" || (e.status === null && e.signal !== null && e.signal !== undefined) };
+/** TE2: how long the last runCommand spent cleaning up after a stopped command (0 when it finished). */
+let lastCleanupMs = 0;
+/**
+ * Runs a turn-end command. `timedOut` is a true timeout only (ETIMEDOUT): a command killed by a signal or crashing counts
+ * as a failure, so TE1 never calls a crash "busy". More than 64 MB of output (ENOBUFS) is a failure too, said plainly.
+ * TE2: at a timeout or an overflow Node stops the shell only, so on Windows what the command started is found and killed
+ * then (treekill.ts): one read of the process table (2 s or so, at most 20), paid only when a command was stopped, never by
+ * one that finished. On Linux and macOS orphans are re-parented at once and are not reached (a process group would).
+ */
+const runCommand = ({ command, cwd, limitMs, cleanupUntil }: { command: string; cwd: string; limitMs: number; /** TE2: the time the cleanup after a stopped command must end by (the turn's deadline); 5 s when not given. */ cleanupUntil?: number }): Ran => {
+  lastCleanupMs = 0;
+  const since = Date.now();
+  const r = spawnSync(forShell(command), { cwd, shell: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: limitMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, env: { ...process.env, RATCHET_CHILD: "1" } });
+  const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
+  const stdout = r.stdout ?? "";
+  const stderr = r.stderr ?? "";
+  if (code === "ETIMEDOUT" || code === "ENOBUFS") {
+    const ended = Date.now();
+    // The table read may take only what the turn has left (1 to 20 s): it never pushes the turn past its deadline. A read
+    // that runs out kills nothing (fail closed).
+    const readMs = Math.max(1000, Math.min(20_000, (cleanupUntil ?? ended + 5000) - ended));
+    killLeftovers(r.pid, since, ended, () => readProcRows(readMs));
+    // The table read is the harness's time, not the command's: it stays out of the command's seconds and the limits.
+    lastCleanupMs = Date.now() - ended;
   }
+  if (code === "ENOBUFS") return { status: 2, output: `${stdout}\n${stderr}\nstopped: the command wrote more than 64 MB of output`, timedOut: false };
+  if (code === "ETIMEDOUT") return { status: r.status ?? 2, output: `${stdout}\n${stderr}`, timedOut: true };
+  if (r.status === 0) return { status: 0, output: stdout, timedOut: false };
+  return { status: r.status ?? 2, output: `${stdout}\n${stderr}`, timedOut: false };
 };
 
 /** Above this many tracked files the baseline tree is not copied out: the answer stays "not known". */
@@ -177,7 +210,7 @@ export const checkOrder = (changed: string[]): string[] => [...changed.filter((f
  * The turn checks for one repository: the file checks on every file the session changed, then the project's commands,
  * one at a time, inside the time budget. Returns null when the session changed nothing here.
  */
-export const runTurn = ({ sessionId, baseline, now = Date.now, stopDeadline }: { sessionId: string; baseline: Baseline; now?: () => number; /** The one deadline of this Stop, shared by every repository it checks. */ stopDeadline?: number }): TurnResult | null => {
+export const runTurn = ({ sessionId, baseline, now = Date.now, stopDeadline, ram = ramUsed }: { sessionId: string; baseline: Baseline; now?: () => number; /** The one deadline of this Stop, shared by every repository it checks. */ stopDeadline?: number; /** TE1: percent of RAM in use, unrounded; a test hands in its own. */ ram?: () => number }): TurnResult | null => {
   const { root } = baseline;
   const began = now();
   const changedNow = changedFiles(baseline);
@@ -259,8 +292,11 @@ export const runTurn = ({ sessionId, baseline, now = Date.now, stopDeadline }: {
     }
     const ownLimitMs = (check.timeoutS ?? 60) * 1000;
     const limitMs = Math.min(ownLimitMs, leftMs);
+    // TE1: the machine's memory just before the start, so a command that uses it up during its run is never called busy.
+    const ramBefore = ram();
     const started = now();
-    const { status, output, timedOut } = builtin ? ((r) => ({ ...r, timedOut: r.status === 124 }))(runBuiltin({ command: check.command, root, files: matching, deadline: now() + limitMs, head: baseline.head, spec: { ...(check.build ? { build: check.build } : {}), ...(check.into ? { into: check.into } : {}) } })) : runCommand({ command, cwd: root, limitMs });
+    const { status, output, timedOut } = builtin ? ((r) => ({ ...r, timedOut: r.status === 124 }))(runBuiltin({ command: check.command, root, files: matching, deadline: now() + limitMs, head: baseline.head, spec: { ...(check.build ? { build: check.build } : {}), ...(check.into ? { into: check.into } : {}) } })) : runCommand({ command, cwd: root, limitMs, cleanupUntil: deadline });
+    const cleanupMs = builtin ? 0 : lastCleanupMs;
     let knownGreen = turn.passed.includes(command) || (baseline.clean && baseline.head !== null && green[greenKey] === baseline.head);
     if (!knownGreen && !timedOut && status !== 0 && !check.onlyChanged && !builtin && !broke(output)) {
       const before = passedAtBaseline({ baseline, command, limitMs: Math.min((check.timeoutS ?? 60) * 1000, deadline - now()) });
@@ -272,8 +308,10 @@ export const runTurn = ({ sessionId, baseline, now = Date.now, stopDeadline }: {
         }
       } else if (before === false) inheritedNote = " It fails on the baseline commit too.";
     }
+    // TE1: only a true timeout on the command's own limit; a cut by the turn's budget is noted as such below.
+    const busy = timedOut && leftMs >= ownLimitMs ? busyBefore(ramBefore) : undefined;
     // lf and protected name each changed file they judge; generated is judged like a command, so drift older than the session does not hold.
-    const judged = judgeCommand({ check: builtin && builtinName(check.command) !== "generated" ? { ...check, onlyChanged: true } : check, kind, command, status, output, timedOut, changed, knownGreen, seconds: Math.round((now() - started) / 100) / 10 });
+    const judged = judgeCommand({ check: builtin && builtinName(check.command) !== "generated" ? { ...check, onlyChanged: true } : check, kind, command, status, output, timedOut, changed, knownGreen, seconds: Math.round(Math.max(0, now() - started - cleanupMs) / 100) / 10, ...(busy ? { busy } : {}) });
     if (judged.finding && inheritedNote) judged.finding.detail += inheritedNote;
     // A command on trial reports and never holds the turn: a test the harness wrote starts here, like its rules.
     if (judged.finding && check.stage === "trial") {

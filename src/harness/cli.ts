@@ -11,12 +11,13 @@ import { clearSwitch, effective, home, normRoot, projectDir, projectFile, readCo
 import { isWritten, readRules } from "./turn.ts";
 import { ceiling, effectiveLimits, renderLimits, replay, turnStats, unrunAtEnd } from "./limits.ts";
 import { featureMap, generatedGuides, outcomes, pairTests, parseLog, renderFeatureMap, renderOutcomes } from "./outcomes.ts";
-import { writeText } from "./state.ts";
+import { logLine, writeText } from "./state.ts";
 import { allAssessments, gatherFacts, realRecords, runAuto } from "./auto.ts";
 import { levelOf, renderLevel } from "./level.ts";
 import { allowProtected, normalizeGlob } from "./protected.ts";
-import { callerWorkflow, codeqlWorkflow, GATE_REPO, gateExistsAt, otherLock, planCi, readCiPackages, readNodeVersion, resolveTag, rulesetJson, withBlameIgnore } from "./ciinit.ts";
+import { callerWorkflow, codeqlWorkflow, GATE_REPO, gateExistsAt, otherLock, planCi, readCiPackages, plainBranchName, readDefaultBranch, readNodeVersion, resolveTag, rulesetJson, withBlameIgnore } from "./ciinit.ts";
 import { briefText } from "./brief.ts";
+import { doctor, freeCiLock, realGh } from "./cidoctor.ts";
 import { ciCheck } from "./cicheck.ts";
 import { builtinName } from "./builtins.ts";
 import { checkCandidates, hasTypescriptAt, readPackages, readPyprojects, tryCheck } from "./checks.ts";
@@ -68,9 +69,11 @@ ratchet census [--project <dir>] [--tighten]          every rule: count now agai
 ratchet hatches [--project <dir>] [--set-ceiling]     escape hatches in the repository against the stored ceiling
 ratchet measure [--project <dir>] [--last 200]        outcomes from git history and the harness's own records
 ratchet check --base <ref> [--checks name,name] [--project <dir>]   the turn-end checks on everything changed since <ref>, for CI: any finding fails (exit 1)
-ratchet ci codeql [--project <dir>] [--force]   write .github/workflows/codeql.yml (JavaScript and TypeScript), pinned; not part of ci-ok
+ratchet ci doctor [--project <dir>] [--main-only] [--quiet] [--lock-token <t>]   read-only: the default branch's last CI run (never started, failed, cancelled ...), whether ci-ok is required, whether the gate is pinned; exit 0 ok, 1 a problem, 2 could not check
+ratchet ci codeql [--project <dir>] [--default-branch <name>] [--force]   write .github/workflows/codeql.yml (JavaScript and TypeScript), pinned; not part of ci-ok
 ratchet ci blame-ignore --commit <sha> [--note <text>] [--project <dir>]   list a layout-only commit (a formatter run) in .git-blame-ignore-revs
-ratchet ci init [--project <dir>] [--os ubuntu-latest,windows-latest] [--ref <commit>] [--tag <name>] [--skip-ref-check] [--force]   write .github/workflows/ci.yml calling the reusable gate; prints the ruleset command, pushes nothing
+ratchet ci init [--project <dir>] [--os ubuntu-latest,windows-latest] [--ref <commit>] [--tag <name>] [--skip-ref-check] [--default-branch <name>] [--push-branches default|all] [--docs-skip] [--force]   write .github/workflows/ci.yml calling the reusable gate; prints the ruleset command, pushes nothing
+                                                      --docs-skip: skip lint and tests on Markdown-only changes; leave it off if a test reads Markdown, and use it only with a gate release that has the docs-skip input
 ratchet allow-protected --path <glob> [--minutes 30] [--project <dir>]   allow changes to protected files (builtin:protected) for a while, logged
 ratchet must-not add --files <glob>... --pattern <regex on the line> --reason <why it is fine> [--project <dir>]
 ratchet must-not from-vault --vault <dir> --review <review .json>... [--project <dir>]   false-alarm rulings become must-not-flag cases
@@ -510,15 +513,36 @@ export const harnessCli = (argv: string[], source: string): number => {
     return 1;
   }
 
+  if (command === "ci" && sub === "doctor") {
+    const quiet = args.has("quiet");
+    const token = args.flag("lock-token", "");
+    try {
+      const { parts, code } = doctor(realGh, root, { mainOnly: args.has("main-only") });
+      for (const p of parts) {
+        if (!quiet) say(`${p.state === "ok" ? "ok" : p.state === "problem" ? "PROBLEM" : "could not check"}  ${p.name}: ${p.line}`);
+        else if (p.state === "could not check") logLine("errors.log", `ci doctor, ${root}: ${p.name}: ${p.line}`);
+      }
+      return code;
+    } finally {
+      // The session-start refresh (B5) hands its lock token here; only that refresh frees the lock.
+      if (token !== "") freeCiLock(root, token);
+    }
+  }
+
   if (command === "ci" && sub === "codeql") {
     const target = path.join(root, ".github", "workflows", "codeql.yml");
     if (fs.existsSync(target) && !args.has("force")) {
       say(`A workflow is already there: ${target}. Use --force to write it again.`);
       return 1;
     }
+    const branch = args.flag("default-branch", "") || readDefaultBranch(root) || "";
+    if (!plainBranchName(branch)) {
+      say(branch === "" ? "Could not tell the default branch (from origin or from GitHub). Give it: ratchet ci codeql --default-branch <name>" : `${branch} is not a plain branch name (letters, digits, . _ / -; no leading -).`);
+      return 1;
+    }
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, codeqlWorkflow());
-    say(`Wrote ${target}: CodeQL for JavaScript and TypeScript on every push, pull request and weekly. It does not block merges unless you add it to the ruleset. Nothing was committed or pushed.`);
+    fs.writeFileSync(target, codeqlWorkflow(branch));
+    say(`Wrote ${target}: CodeQL for JavaScript and TypeScript on pull requests, pushes to ${branch}, and weekly. It does not block merges unless you add it to the ruleset. Nothing was committed or pushed.`);
     return 0;
   }
 
@@ -541,6 +565,11 @@ export const harnessCli = (argv: string[], source: string): number => {
       say(`A workflow is already there: ${target}. Use --force to write it again.`);
       return 1;
     }
+    const pushBranches = args.flag("push-branches", "default");
+    if (pushBranches !== "default" && pushBranches !== "all") {
+      say("--push-branches is default (pushes to the default branch only; pull requests run the rest) or all.");
+      return 1;
+    }
     const tracked = trackedFiles(root);
     const os = args.flag("os", "").split(",").map((s) => s.trim()).filter(Boolean);
     const nodeVersion = readNodeVersion(root);
@@ -552,6 +581,17 @@ export const harnessCli = (argv: string[], source: string): number => {
     const lock = otherLock(tracked, plan.workingDirectory);
     if (lock) {
       say(`${plan.workingDirectory === "." ? "" : `${plan.workingDirectory}/`}${lock} is there: the gate installs with npm, which would ignore it. Write the workflow by hand for that package manager.`);
+      return 1;
+    }
+    // Read only when it is used, and after the local refusals: the lookup can take two network calls.
+    const givenBranch = args.flag("default-branch", "");
+    if (givenBranch !== "" && !plainBranchName(givenBranch)) {
+      say(`--default-branch ${givenBranch} is not a plain branch name (letters, digits, . _ / -; no leading -).`);
+      return 1;
+    }
+    const defaultBranch = pushBranches === "all" ? "" : givenBranch || readDefaultBranch(root) || "";
+    if (pushBranches === "default" && !plainBranchName(defaultBranch)) {
+      say(defaultBranch === "" ? "Could not tell the default branch (from origin or from GitHub). Give it: ratchet ci init --default-branch <name>, or run CI on every push with --push-branches all." : `The default branch ${defaultBranch} has characters a workflow filter would read as a pattern. Use --push-branches all.`);
       return 1;
     }
     const version = readJson<{ version?: string }>(path.join(source, "package.json"), {}).version ?? "";
@@ -573,7 +613,10 @@ export const harnessCli = (argv: string[], source: string): number => {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     // A project that keeps its Ratchet config in the tree gets Ratchet's checks in CI as well.
     const ratchetCheck = fs.existsSync(path.join(root, ".ratchet", "config.json"));
-    fs.writeFileSync(target, callerWorkflow({ plan, sha, tag, ratchetCheck }));
+    const docsSkip = args.has("docs-skip");
+    fs.writeFileSync(target, callerWorkflow({ plan, sha, tag, ratchetCheck, defaultBranch, pushBranches, docsSkip }));
+    say(pushBranches === "all" ? "CI runs on a push to any branch, and on pull requests." : `CI runs on pushes to ${defaultBranch}, on pull requests and in the merge queue; a newer push to a pull request cancels the older run.`);
+    if (docsSkip) say("Lint and tests are skipped when a change touches only Markdown files and LICENSE (Ratchet's checks still run). Leave --docs-skip off if a test reads a Markdown file.");
     if (ratchetCheck) say("The gate also runs Ratchet's checks on every change (the config in .ratchet/), with Ratchet installed from the same commit.");
     const rulesetFile = path.join(projectDir(root), "ruleset-ci-ok.json");
     writeText(rulesetFile, rulesetJson());

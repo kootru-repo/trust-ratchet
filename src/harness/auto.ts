@@ -15,8 +15,8 @@ import { featureMap, outcomes, parseLog } from "./outcomes.ts";
 import { candidates, choose, DEFAULT_CAP, DEFAULT_SHAPES, type FixFile, type Judged, type Shape } from "./propose.ts";
 import { matchesAny, ruleLines, type Rule } from "./rules.ts";
 import { fileAtCommit, trackedFiles } from "./session.ts";
-import { effective, home, normRoot, projectDir, projectFile, readConfig, readJson, readState, writeJson, writeText, type CheckCmd, type ProjectConfig } from "./state.ts";
-import { isWritten, readRules } from "./turn.ts";
+import { effective, home, normRoot, projectDir, projectFile, ramPercent, readConfig, readJson, readState, writeJson, writeText, type CheckCmd, type ProjectConfig } from "./state.ts";
+import { isWritten, MACHINE_BUSY, readRules } from "./turn.ts";
 import { ceiling as limitCeiling, decide, effectiveLimits, renderLimits, turnStats, unrunAtEnd, type LastMove } from "./limits.ts";
 
 /**
@@ -27,8 +27,30 @@ import { ceiling as limitCeiling, decide, effectiveLimits, renderLimits, turnSta
  * or weakens anything a person added, never edits a file of the repository and never commits. Every change is
  * written to a log with what to do to undo it.
  */
-export type AutoState = { root: string; /** Marks of the switch command, and how many contradictions of the measure were already told. */ onAt?: string; offBy?: string; contradictionsTold?: number; /** Written tests a session acted on: they hold a turn and are not put back on trial. */ guardsPromoted?: string[]; pointer?: string; recordPointer?: string; eventOffset?: number; skippedTests?: Record<string, string>; watched?: string[]; /** Checks tried and not kept, with the stamp of the file that suggested each. */ triedChecks?: Record<string, string>; /** The written tests: the commit read up to, and the fixes already tried. */ guardPointer?: string; guardTried?: string[]; /** The loop's last move of the turn-end limits. */ limitMove?: LastMove };
+export type AutoState = { root: string; /** Marks of the switch command, and how many contradictions of the measure were already told. */ onAt?: string; offBy?: string; contradictionsTold?: number; /** Written tests a session acted on: they hold a turn and are not put back on trial. */ guardsPromoted?: string[]; pointer?: string; recordPointer?: string; eventOffset?: number; skippedTests?: Record<string, string>; watched?: string[]; /** Checks tried and not kept, with the stamp of the file that suggested each. */ triedChecks?: Record<string, string>; /** The written tests: the commit read up to, and the fixes already tried. */ guardPointer?: string; guardTried?: string[]; /** TE1: tests already named for timing out on a busy machine. */ busyNamed?: string[]; /** The loop's last move of the turn-end limits. */ limitMove?: LastMove };
 export type Tally = { fired: number; fixed: number; letGo: number };
+/** Pure: per test, the turn ends among these that it failed for reasons outside the session or could not run. A
+ *  timeout on a busy machine (TE1, "machine busy ...") is not counted, nor is a test not reached by the cap or budget. */
+export const unmapCounts = (records: { kind: string; name: string; status: string; note?: string }[][]): Record<string, number> => {
+  const out: Record<string, number> = {};
+  for (const outcomes of records) {
+    for (const o of outcomes) {
+      const broken = o.status === "fail-elsewhere" || (o.status === "not-run" && /^(did not finish|could not run)/.test(o.note ?? ""));
+      if (o.kind === "test" && broken) out[o.name] = (out[o.name] ?? 0) + 1;
+    }
+  }
+  return out;
+};
+
+/** TE1: how many of the recent turn ends a test must have timed out on a busy machine before it is named. */
+export const BUSY_NOTE_AT = 10;
+/** Pure: per test, the turn ends among these where it timed out on a busy machine. */
+export const busyCounts = (records: { kind: string; name: string; status: string; note?: string }[][]): Record<string, number> => {
+  const out: Record<string, number> = {};
+  for (const outcomes of records) for (const o of outcomes) if (o.kind === "test" && o.status === "not-run" && (o.note ?? "").startsWith(MACHINE_BUSY)) out[o.name] = (out[o.name] ?? 0) + 1;
+  return out;
+};
+
 /** open: the findings standing per session. stood: those already counted once as let go in that session. */
 export type Ledger = { rules: Record<string, Tally>; open: Record<string, string[]>; stood?: Record<string, string[]>; /** The tally of a rule at the moment the loop promoted it. */ promoted?: Record<string, Tally> };
 /** What the edit hook saw right after one edit: the rules that fire on that file now. */
@@ -260,8 +282,6 @@ export const whenFor = ({ test, text, files, read, depth = 3, max = 40 }: { test
 };
 
 export const isTestFile = (f: string): boolean => /(^|\/)test_[^/]+\.py$|\.test\.(ts|tsx|mts|mjs|js)$/.test(f);
-
-const ramPercent = (): number => Math.round(100 * (1 - os.freemem() / os.totalmem()));
 
 type Paths = { dir: string; state: string; ledger: string; log: string; notes: string; assess: string; lock: string; events: string };
 const paths = (root: string): Paths => {
@@ -708,14 +728,8 @@ export const runAuto = ({ root, maxCommits = 20, maxTests = 3, backlog = false, 
     // A test the loop mapped that keeps failing for reasons outside the session, or cannot run, is taken out again
     // (its own items only). A test that was merely not reached, by the cap or the time budget, is not counted. It is
     // tried again only when its file changes, so it cannot swing in and out.
-    const elsewhere: Record<string, number> = {};
-    for (const name of recordNames.slice(-30)) {
-      const rec = readJson<RecordFile | null>(path.join(p.dir, "records", name), null);
-      for (const o of rec?.outcomes ?? []) {
-        const broken = o.status === "fail-elsewhere" || (o.status === "not-run" && /^(did not finish|could not run)/.test(o.note ?? ""));
-        if (o.kind === "test" && broken) elsewhere[o.name] = (elsewhere[o.name] ?? 0) + 1;
-      }
-    }
+    const recent = recordNames.slice(-30).map((name) => readJson<RecordFile | null>(path.join(p.dir, "records", name), null)?.outcomes ?? []);
+    const elsewhere = unmapCounts(recent);
     for (const t of (readConfig(root).tests ?? []).filter((x) => x.origin === "auto" && (elsewhere[x.name] ?? 0) >= 3)) {
       editConfig((c) => ({ ...c, tests: (c.tests ?? []).filter((x) => !(x.name === t.name && x.origin === "auto")) }));
       const file = files.find((f) => t.command.includes(f));
@@ -723,6 +737,16 @@ export const runAuto = ({ root, maxCommits = 20, maxTests = 3, backlog = false, 
       change(`test ${t.name} unmapped: in ${elsewhere[t.name]} recent turns it failed for reasons outside the session or could not run. It was mapped by the loop.`, `add it back to tests in ${configFile}: ${JSON.stringify(t)}`);
     }
     state.skippedTests = skipped;
+
+    // TE1: a mapped test that keeps timing out on a busy machine is not taken out (above), and is never given a longer
+    // timeout by the loop: it is named once, for the person to decide. Named again only after it has dropped below.
+    const busy = busyCounts(recent);
+    const busyNamed = new Set(state.busyNamed ?? []);
+    for (const t of (readConfig(root).tests ?? []).filter((x) => (busy[x.name] ?? 0) >= BUSY_NOTE_AT && !busyNamed.has(x.name))) {
+      notes.push(`test ${t.name} timed out on a busy machine in ${busy[t.name]} of the last ${recent.length} turn ends: it may hang, or need a quieter machine or a longer timeout (the USER's call; the loop changes neither).`);
+      busyNamed.add(t.name);
+    }
+    state.busyNamed = [...busyNamed].filter((name) => (busy[name] ?? 0) >= BUSY_NOTE_AT);
 
     // 4b. Find a check: a type-check or lint the project could run and does not. One is tried a pass. It is mapped
     // only when it ran clean and left the working tree as it was; one that did not is tried again when the file

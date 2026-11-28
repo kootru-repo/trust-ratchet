@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { countVerdict, type VerdictWord } from "../harness/mergeclass.ts";
 import { subscriptionEnv } from "../subscription.ts";
-import { decideLaunch, DEFAULT_LIMITS, readMachine, type Limits, type Machine } from "./launchgate.ts";
+import { decideLaunch, DEFAULT_LIMITS, launchEntry, readMachine, type LaunchDecision, type LaunchEntry, type Limits, type Machine } from "./launchgate.ts";
 import { coverage, type Coverage, type Returned } from "./slices.ts";
 import { judgeWorker, showsNothingNew, type Probe, type WorkerRecord } from "./stuck.ts";
 import { acceptVerdict, patchId, type Check, type Handover } from "./verdict.ts";
@@ -46,6 +46,8 @@ export type Options = {
   pollMs?: number;
   /** Reads the machine for the launch gate. Default: the real one. */
   machine?: (workers: number) => Machine | Promise<Machine>;
+  /** LG1: where launch decisions go. Off unless given: one entry at a slice's first wait, and one at its go or hold. */
+  log?: (e: LaunchEntry) => void;
   now?: () => number;
   /** Environment to derive from; billing variables are stripped. Default: process.env. */
   env?: Record<string, string | undefined>;
@@ -170,14 +172,24 @@ export const runSwarm = async (o: Options): Promise<RunRecord> => {
     if (held()) sawHold = true;
     // K6: wait on the launch gate; K9: a hold ends all launches.
     let blocked = false;
+    let polls = 0;
+    let last: { m: Machine; d: LaunchDecision } | null = null;
     while (!sawHold) {
-      const d = decideLaunch(await machine(running), limits);
+      const m = await machine(running);
+      const d = decideLaunch(m, limits);
+      polls += 1;
+      last = { m, d };
       if (d.start) break;
-      if (!blocked) launchWaits.push({ slice: slice.id, reasons: d.reasons });
+      if (!blocked) {
+        launchWaits.push({ slice: slice.id, reasons: d.reasons });
+        o.log?.(launchEntry(m, d, "swarm", new Date(now()), polls));
+      }
       blocked = true;
       await sleep(pollMs);
       if (held()) sawHold = true;
     }
+    // The final entry: the go, or the last wait before a hold; the first wait was logged above, the polls between are not.
+    if (last && (last.d.start || polls > 1)) o.log?.(launchEntry(last.m, last.d, "swarm", new Date(now()), polls));
     if (sawHold) {
       gap(slice.id, "not started: the hold file exists");
       continue;

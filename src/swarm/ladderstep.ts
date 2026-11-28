@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { decideStep, passedStep, type RunRecord, type Step, type StepDecision } from "./ladder.ts";
-import { DEFAULT_LIMITS, type Limits, type Machine } from "./launchgate.ts";
+import { DEFAULT_LIMITS, type LaunchEntry, type Limits, type Machine } from "./launchgate.ts";
 import { runSwarm, type RunRecord as SwarmRecord, type Slice, type SpawnWorker, type Verify } from "./orchestrator.ts";
 
 /** The generalised ladder runner: reads the run records, takes a census of other projects, asks decideStep, and only then runs. Pure parts first; every impure part is injected. */
@@ -239,6 +239,8 @@ export type ExecuteInput = {
   spawnWorker: SpawnWorker;
   verify: Verify;
   machine: (workers: number) => Machine | Promise<Machine>;
+  /** LG1: where the swarm's launch decisions go; none when not given. */
+  log?: (e: LaunchEntry) => void;
   limits: Limits;
   holdFile: string;
   root: string;
@@ -276,7 +278,7 @@ export const executeStep = async (x: ExecuteInput): Promise<{ live: Record<strin
   let swarm: SwarmRecord;
   try {
     const slices: Slice[] = x.tasks.map((t) => ({ id: t.id, files: t.files, prompt: x.promptOf(t), root: x.rootOf(t) }));
-    swarm = await runSwarm({ slices, spawnWorker, verify: x.verify, holdFile: x.holdFile, recordFile: path.join(x.outDir, "orchestrator-record.json"), root: x.root, limits: x.limits, machine: x.machine, stuckAfterMs: x.stuckAfterMs ?? 8 * 60 * 1000, pollMs: x.pollMs ?? 2000, env: x.env, now });
+    swarm = await runSwarm({ slices, spawnWorker, verify: x.verify, holdFile: x.holdFile, recordFile: path.join(x.outDir, "orchestrator-record.json"), root: x.root, limits: x.limits, machine: x.machine, ...(x.log ? { log: x.log } : {}), stuckAfterMs: x.stuckAfterMs ?? 8 * 60 * 1000, pollMs: x.pollMs ?? 2000, env: x.env, now });
   } finally {
     clearTimeout(timer);
   }

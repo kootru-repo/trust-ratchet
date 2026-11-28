@@ -131,6 +131,11 @@ export const clearSwitch = (root: string): State => {
   return state;
 };
 
+/** Percent of RAM in use now, unrounded: the turn end's busy reading (TE1) compares it as the launch gate does. */
+export const ramUsed = (): number => 100 * (1 - os.freemem() / os.totalmem());
+/** The same, rounded, for the loop's memory guard and its notes. */
+export const ramPercent = (): number => Math.round(ramUsed());
+
 export const projectDir = (root: string): string => path.join(home(), "projects", slug(root));
 
 /** Where a project file is read from: `.ratchet/` in the repository when it holds the file, else the harness home. */
